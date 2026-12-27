@@ -72,6 +72,9 @@ importers:
       '@eslint/js':
         specifier: ^10.0.1
         version: 10.0.1(eslint@10.6.0(jiti@2.7.0))
+      '@octokit/graphql-schema':
+        specifier: 16.0.0
+        version: 16.0.0
       '@playwright/test':
         specifier: ^1.61.1
         version: 1.61.1
@@ -123,6 +126,9 @@ importers:
       globals:
         specifier: ^17.7.0
         version: 17.7.0
+      graphql:
+        specifier: 16.15.0
+        version: 16.15.0
       husky:
         specifier: ^9.1.7
         version: 9.1.7
@@ -1221,6 +1227,9 @@ packages:
   '@octokit/endpoint@11.0.3':
     resolution: {integrity: sha512-FWFlNxghg4HrXkD3ifYbS/IdL/mDHjh9QcsNyhQjN8dplUoZbejsdpmuqdA76nxj2xoWPs7p8uX2SNr9rYu0Ag==}
     engines: {node: '>= 20'}
+
+  '@octokit/graphql-schema@16.0.0':
+    resolution: {integrity: sha512-PBlyNm5nXoz69XMBygjaotDtUQiv+ekLfDB4ixrpc+8KZ3zLyi8rlTmkx0EQhsTyYJZVKMBAu4+wxPssnvRRHQ==}
 
   '@octokit/graphql@9.0.3':
     resolution: {integrity: sha512-grAEuupr/C1rALFnXTv6ZQhFuL1D8G5y8CN04RgrO4FIPMrtm+mcZzFG7dcBm+nq+1ppNixu+Jd78aeJOYxlGA==}
@@ -2725,6 +2734,16 @@ packages:
   graceful-fs@4.2.11:
     resolution: {integrity: sha512-RbJ5/jmFcNNCcDV5o9eTnBLJ/HszWV0P73bc+Ff4nS/rJj+YaS6IGyiOL0VoBYX+l1Wrl3k63h/KrH+nhJ0XvQ==}
 
+  graphql-tag@2.13.0:
+    resolution: {integrity: sha512-8M0RhYj4TYS3K5e1TfplDa5x4MEHf0/RbXYfG/Y9ltWtaMr6OxFaaAZoEV8sdUadaQMkV9ACEmmLSnxTA8DAPw==}
+    engines: {node: '>=10'}
+    peerDependencies:
+      graphql: ^0.9.0 || ^0.10.0 || ^0.11.0 || ^0.12.0 || ^0.13.0 || ^14.0.0 || ^15.0.0 || ^16.0.0 || ^17.0.0
+
+  graphql@16.15.0:
+    resolution: {integrity: sha512-32kz9FecohDiC/tgcViwnRXM7HFBVTPiW7pHO+DikKOI5KjhU/jNULOReXsrFqt2WAYbE9xFXsTffJw6iTO8qw==}
+    engines: {node: ^12.22.0 || ^14.16.0 || ^16.0.0 || >=17.0.0}
+
   handlebars@4.7.9:
     resolution: {integrity: sha512-4E71E0rpOaQuJR2A3xDZ+GM1HyWYv1clR58tC8emQNeQe3RH7MAzSbat+V0wG78LQBo6m6bzSG/L4pBuCsgnUQ==}
     engines: {node: '>=0.4.7'}
@@ -3307,6 +3326,7 @@ packages:
   marked-terminal@7.3.0:
     resolution: {integrity: sha512-t4rBvPsHc57uE/2nJOLmMbZCQ4tgAccAED3ngXQqW6g+TxA488JzJ+FK3lQkzBQOI1mRV/r/Kq+1ZlJ4D0owQw==}
     engines: {node: '>=16.0.0'}
+    deprecated: Contains a bug, please upgrade to 7.3.1
     peerDependencies:
       marked: '>=1 <16'
 
@@ -5929,6 +5949,11 @@ snapshots:
       '@octokit/types': 16.0.0
       universal-user-agent: 7.0.3
 
+  '@octokit/graphql-schema@16.0.0':
+    dependencies:
+      graphql: 16.15.0
+      graphql-tag: 2.13.0(graphql@16.15.0)
+
   '@octokit/graphql@9.0.3':
     dependencies:
       '@octokit/request': 10.0.11
@@ -7582,6 +7607,13 @@ snapshots:
   graceful-fs@4.2.10: {}
 
   graceful-fs@4.2.11: {}
+
+  graphql-tag@2.13.0(graphql@16.15.0):
+    dependencies:
+      graphql: 16.15.0
+      tslib: 2.8.1
+
+  graphql@16.15.0: {}
 
   handlebars@4.7.9:
     dependencies:

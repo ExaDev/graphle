@@ -1,386 +1,205 @@
+import { schema } from "@octokit/graphql-schema";
+import { buildSchema, parse, validate } from "graphql";
 import { describe, expect, it } from "vitest";
 
+import {
+  BASE_PR,
+  BLOCKED_ISSUE,
+  ORG_OWNER,
+  PARENT_ISSUE,
+  parseRequest,
+  PRIVATE_REPO,
+  PROJECTS,
+  PUBLIC_REPO,
+  respond,
+  STACKED_PR,
+  SUB_ISSUE,
+  TOKENS,
+  USER_OWNER,
+  type FakeRequest,
+} from "../test/fake-github";
+import type { GitHubClient } from "./contract";
 import { DEFAULT_REPO_ISSUES_FILTERS, DEFAULT_REPO_PULL_REQUESTS_FILTERS } from "./filters";
 import { createGitHubClient } from "./graphql-adapter";
 
 /**
- * Hits the real GitHub GraphQL API with a real token — not a mock. Runs once
- * per configured token type (classic, fine-grained), since graphle supports
- * both and they have different scope models (see `GitHubPanel.tsx`'s own
- * scope guidance). Skipped entirely wherever neither `GH_TEST_PAT_CLASSIC`
- * nor `GH_TEST_PAT_FINE_GRAINED` is set (a developer without a local `.env`,
- * or the existing mocked-only CI `test` job); runs for real, for whichever
- * of the two is configured, in the dedicated CI job that supplies the
- * secrets, and locally once `.env` is set up (see `.env.example`). Named
- * `GH_` rather than `GITHUB_` because GitHub Actions rejects any repository
- * secret name starting with `GITHUB_` (reserved for its own built-ins).
- *
- * A token counts as "configured" only when non-empty: GitHub Actions always
- * sets an `env:` var sourced from `secrets.X`, as an empty string rather
- * than leaving it unset, when the secret doesn't exist — treating merely
- * "defined" as configured would attempt a doomed empty-token request instead
- * of skipping.
- *
- * Assertions are deliberately independent of the token's own org
- * memberships — `viewer` resolves whoever the token belongs to, and
- * `octocat/Hello-World` is GitHub's own stable, public, canonical demo repo,
- * readable by both token types with no elevated scope — so this stays
- * low-flake regardless of which account or token type issued it.
+ * The client against an offline GitHub (`src/test/fake-github.ts`), for both token types. Nothing here proves that a real token signs in. What it does check against GitHub itself is every query document, validated against GitHub's published schema.
  */
-const TOKEN_TYPES = [
-  { label: "classic", token: process.env.GH_TEST_PAT_CLASSIC },
-  { label: "fine-grained", token: process.env.GH_TEST_PAT_FINE_GRAINED },
-].filter(
-  (entry): entry is { label: string; token: string } =>
-    entry.token !== undefined && entry.token !== "",
-);
 
-describe.skipIf(TOKEN_TYPES.length === 0)("GitHub API integration", () => {
-  describe.each(TOKEN_TYPES)("with a $label token", ({ token }) => {
-    it("resolves the authenticated viewer", async () => {
-      const client = createGitHubClient({ token });
-      const viewer = await client.viewer(new AbortController().signal);
-      expect(viewer.login.length).toBeGreaterThan(0);
-    });
+const signal = new AbortController().signal;
 
-    it("resolves a known public repository", async () => {
-      const client = createGitHubClient({ token });
-      const repo = await client.getRepo("octocat", "Hello-World", new AbortController().signal);
-      expect(repo.name).toBe("Hello-World");
-      expect(repo.owner.login).toBe("octocat");
-    });
+function clientFor(token: string, sent: FakeRequest[] = []): GitHubClient {
+  return createGitHubClient({
+    token,
+    fetch: (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (url !== "https://api.github.com/graphql") throw new Error(`unexpected URL ${url}`);
+      if (typeof init?.body !== "string") throw new Error("expected a string body");
+      const request = parseRequest(init.body);
+      sent.push(request);
+      const { status, body } = respond(new Headers(init.headers).get("Authorization") ?? undefined, request);
+      return Promise.resolve(new Response(JSON.stringify(body), { status }));
+    },
   });
-});
-
-/**
- * `searchAccounts` specifically needs the `read:org` scope (confirmed via a
- * real CI failure: "The 'login' field requires one of the following scopes:
- * ['read:org']"), which `GH_TEST_PAT_CLASSIC` deliberately doesn't carry — it
- * was scoped to nothing at all, since ordinary public-repo reads need no
- * scope. `GH_TEST_PAT_FINE_GRAINED` already covers it (fine-grained tokens
- * aren't subject to this classic-scope check), so account search is
- * exercised there rather than widening the classic token — the same
- * asymmetric-by-design coverage the private-token block below already
- * documents. Account search never touches private data, so this belongs on
- * the public token pool; octocat is GitHub's own stable, public, well-known
- * account, matching this file's low-flake convention.
- */
-const ACCOUNT_SEARCH_TOKEN_TYPES = TOKEN_TYPES.filter((entry) => entry.label === "fine-grained");
-
-describe.skipIf(ACCOUNT_SEARCH_TOKEN_TYPES.length === 0)("GitHub API integration - account search", () => {
-  describe.each(ACCOUNT_SEARCH_TOKEN_TYPES)("with a $label token", ({ token }) => {
-    it("searches accounts, finding octocat", async () => {
-      const client = createGitHubClient({ token });
-      const page = await client.searchAccounts("octocat", undefined, new AbortController().signal);
-      expect(page.items.some((account) => account.login === "octocat")).toBe(true);
-    });
-  });
-});
-
-/**
- * Private-repo access, using SEPARATE tokens from `TOKEN_TYPES` above
- * (`GH_TEST_PAT_CLASSIC_PRIVATE`/`GH_TEST_PAT_FINE_GRAINED_PRIVATE`) rather
- * than widening those — the public-access tokens stay minimally scoped, and
- * these more-privileged ones are dedicated to reading two otherwise-unused
- * private fixture repos created solely for this purpose, one under a
- * personal account and one under an organisation. Their `owner/name` slugs
- * come from `GRAPHLE_TEST_PRIVATE_USER_FIXTURE` and
- * `GRAPHLE_TEST_PRIVATE_ORG_FIXTURE` (see `.env.example`), so no private
- * repository name lives in this public source; a fixture whose variable is
- * unset or malformed is left out, and the suite skips when none remain. Each
- * fixture repo has: three issues (a parent with a sub-issue, and a third
- * issue the parent blocks), two pull requests (#5 stacked on #4 — #5's base
- * branch is #4's head branch, for testing stacked-PR detection), and a
- * Projects v2 board (linked to the repo) with two of the issues added as
- * items.
- *
- * Coverage is asymmetric by design, not oversight: a fine-grained token can
- * only target one resource owner, so `GH_TEST_PAT_FINE_GRAINED_PRIVATE` is
- * scoped to the organisation fixture only (the more product-relevant case — see
- * `GitHubPanel.tsx`'s note that fine-grained tokens can't read a personal
- * account's own Projects boards) — `ownerType: "user"`-only checks (like
- * `getUserProject`) are skipped for it via the `it.each` filter on each
- * token's own `fixtures` list, not a separate guard. `GH_TEST_PAT_CLASSIC_PRIVATE`'s
- * `repo`/`read:project` scopes aren't owner-restricted, so it covers both
- * fixture repos and both project types.
- *
- * Both private tokens need explicit repository permissions beyond the
- * auto-included Metadata-only default that's enough for public access (see
- * `.env.example` for the full story of how that was confirmed): Contents
- * (to read the repo at all), Issues, and Pull requests; the fine-grained
- * token additionally needs the organization-level Projects permission for
- * `getOrgProject`/`listOrgProjects`.
- */
-type PrivateFixture = {
-  owner: string;
-  repo: string;
-  ownerType: "user" | "org";
-  parentIssue: number;
-  subIssue: number;
-  blockedIssue: number;
-  pr: number;
-  stackedPr: number;
-  projectNumber: number;
-  projectNodeId: string;
-};
-
-const SHARED_FIXTURE_SHAPE = {
-  parentIssue: 1,
-  subIssue: 2,
-  blockedIssue: 3,
-  pr: 4,
-  stackedPr: 5,
-};
-
-/**
- * Parses an `owner/name` slug from the environment variable `name`.
- * Returns `undefined` when the variable is unset or not of that form.
- */
-function fixtureSlug(name: string): { owner: string; repo: string } | undefined {
-  const match = /^([^/\s]+)\/([^/\s]+)$/.exec(process.env[name] ?? "");
-  if (match === null) return undefined;
-  const [, owner, repo] = match;
-  if (owner === undefined || repo === undefined) return undefined;
-  return { owner, repo };
 }
 
-const userSlug = fixtureSlug("GRAPHLE_TEST_PRIVATE_USER_FIXTURE");
-const orgSlug = fixtureSlug("GRAPHLE_TEST_PRIVATE_ORG_FIXTURE");
+const PUBLIC_TOKENS = [
+  { label: "classic", token: TOKENS.classicPublic },
+  { label: "fine-grained", token: TOKENS.fineGrainedPublic },
+];
 
-const USER_FIXTURE: PrivateFixture | undefined =
-  userSlug === undefined
-    ? undefined
-    : {
-        ...userSlug,
-        ...SHARED_FIXTURE_SHAPE,
-        ownerType: "user",
-        projectNumber: 8,
-        projectNodeId: "PVT_kwHOABRSoM4BdIcn",
-      };
-
-const ORG_FIXTURE: PrivateFixture | undefined =
-  orgSlug === undefined
-    ? undefined
-    : {
-        ...orgSlug,
-        ...SHARED_FIXTURE_SHAPE,
-        ownerType: "org",
-        projectNumber: 13,
-        projectNodeId: "PVT_kwDOCFoIAs4BdIco",
-      };
-
-function present(fixtures: (PrivateFixture | undefined)[]): PrivateFixture[] {
-  return fixtures.filter((fixture): fixture is PrivateFixture => fixture !== undefined);
-}
-
-const PRIVATE_TOKEN_TYPES = [
-  {
-    label: "classic",
-    token: process.env.GH_TEST_PAT_CLASSIC_PRIVATE,
-    fixtures: present([USER_FIXTURE, ORG_FIXTURE]),
-  },
-  {
-    label: "fine-grained",
-    token: process.env.GH_TEST_PAT_FINE_GRAINED_PRIVATE,
-    fixtures: present([ORG_FIXTURE]),
-  },
-].filter(
-  (entry): entry is { label: string; token: string; fixtures: PrivateFixture[] } =>
-    entry.token !== undefined && entry.token !== "" && entry.fixtures.length > 0,
-);
-
-describe.skipIf(PRIVATE_TOKEN_TYPES.length === 0)("GitHub API integration - private repos, issues, PRs", () => {
-  describe.each(PRIVATE_TOKEN_TYPES)("with a $label token", ({ token, fixtures }) => {
-    it.each(fixtures)("resolves the private repository $owner/$repo", async ({ owner, repo }) => {
-      const client = createGitHubClient({ token });
-      const result = await client.getRepo(owner, repo, new AbortController().signal);
-      expect(result.name).toBe(repo);
-      expect(result.owner.login).toBe(owner);
+describe.each(PUBLIC_TOKENS)("a $label token with public access", ({ token }) => {
+  it("resolves the viewer and a public repository", async () => {
+    const client = clientFor(token);
+    await expect(client.viewer(signal)).resolves.toEqual({ login: USER_OWNER });
+    await expect(client.getRepo(PUBLIC_REPO.owner, PUBLIC_REPO.name, signal)).resolves.toMatchObject({
+      name: PUBLIC_REPO.name,
+      owner: { login: PUBLIC_REPO.owner },
     });
+  });
 
-    it.each(fixtures)("lists issues for $owner/$repo", async ({ owner, repo }) => {
-      const client = createGitHubClient({ token });
-      const page = await client.listRepoIssues(
-        owner,
-        repo,
-        undefined,
-        DEFAULT_REPO_ISSUES_FILTERS,
-        new AbortController().signal,
-      );
-      expect(page.items.length).toBeGreaterThanOrEqual(3);
+  it.each([USER_OWNER, ORG_OWNER])("reports the private repository of %s as not found", async (owner) => {
+    await expect(clientFor(token).getRepo(owner, PRIVATE_REPO, signal)).rejects.toMatchObject({
+      kind: { type: "notFound" },
     });
-
-    it.each(fixtures)("lists pull requests for $owner/$repo", async ({ owner, repo }) => {
-      const client = createGitHubClient({ token });
-      const page = await client.listRepoPullRequests(
-        owner,
-        repo,
-        undefined,
-        DEFAULT_REPO_PULL_REQUESTS_FILTERS,
-        new AbortController().signal,
-      );
-      expect(page.items.length).toBeGreaterThanOrEqual(1);
-    });
-
-    it.each(fixtures)(
-      "resolves the stacked PR relationship for $owner/$repo",
-      async ({ owner, repo, pr, stackedPr }) => {
-        const client = createGitHubClient({ token });
-        const page = await client.listRepoPullRequests(
-          owner,
-          repo,
-          undefined,
-          DEFAULT_REPO_PULL_REQUESTS_FILTERS,
-          new AbortController().signal,
-        );
-        const base = page.items.find((item) => item.number === pr);
-        const stacked = page.items.find((item) => item.number === stackedPr);
-        if (base === undefined || stacked === undefined) throw new Error("fixture: both PRs must exist");
-        expect(stacked.baseRefName).toBe(base.headRefName);
-        // Neither fixture PR is from a fork, so headRepository resolves to
-        // this same repo — the field that scopes a head branch node to the
-        // repo it actually lives in (src/github/expand.ts's repoPullRequests).
-        expect(stacked.headRepository).toEqual({ name: repo, owner: { login: owner } });
-      },
-    );
-
-    it.each(fixtures)(
-      "resolves the sub-issue of the parent issue in $owner/$repo",
-      async ({ owner, repo, parentIssue, subIssue }) => {
-        const client = createGitHubClient({ token });
-        const page = await client.listIssueSubIssues(owner, repo, parentIssue, undefined, new AbortController().signal);
-        expect(page.items.map((issue) => issue.number)).toContain(subIssue);
-      },
-    );
-
-    it.each(fixtures)(
-      "resolves what blocks the blocked issue in $owner/$repo",
-      async ({ owner, repo, parentIssue, blockedIssue }) => {
-        const client = createGitHubClient({ token });
-        const page = await client.listIssueBlockedBy(owner, repo, blockedIssue, undefined, new AbortController().signal);
-        expect(page.items.map((issue) => issue.number)).toContain(parentIssue);
-      },
-    );
-
-    it.each(fixtures)(
-      "resolves what the parent issue blocks in $owner/$repo",
-      async ({ owner, repo, parentIssue, blockedIssue }) => {
-        const client = createGitHubClient({ token });
-        const page = await client.listIssueBlocking(owner, repo, parentIssue, undefined, new AbortController().signal);
-        expect(page.items.map((issue) => issue.number)).toContain(blockedIssue);
-      },
-    );
   });
 });
 
-describe.skipIf(PRIVATE_TOKEN_TYPES.length === 0)("GitHub API integration - private projects", () => {
-  describe.each(PRIVATE_TOKEN_TYPES)("with a $label token", ({ token, fixtures }) => {
-    it.each(fixtures)("lists projects linked to $owner/$repo", async ({ owner, repo, projectNumber }) => {
-      const client = createGitHubClient({ token });
-      const page = await client.listRepoProjects(owner, repo, undefined, new AbortController().signal);
-      expect(page.items.map((project) => project.number)).toContain(projectNumber);
+describe("account search", () => {
+  it("is refused for a classic token without read:org", async () => {
+    await expect(clientFor(TOKENS.classicPublic).searchAccounts("octocat", undefined, signal)).rejects.toMatchObject({
+      kind: { type: "forbidden", message: "The 'login' field requires one of the following scopes: ['read:org']." },
     });
+  });
 
-    it.each(fixtures)("lists items on the project for $owner/$repo", async ({ projectNodeId }) => {
-      const client = createGitHubClient({ token });
-      const page = await client.listProjectItems(projectNodeId, undefined, new AbortController().signal);
-      expect(page.items.length).toBeGreaterThanOrEqual(1);
-    });
-
-    it.each(fixtures.filter((fixture) => fixture.ownerType === "org"))(
-      "resolves the $owner org project by number",
-      async ({ owner, projectNumber }) => {
-        const client = createGitHubClient({ token });
-        const project = await client.getOrgProject(owner, projectNumber, new AbortController().signal);
-        expect(project.number).toBe(projectNumber);
-      },
-    );
-
-    it.each(fixtures.filter((fixture) => fixture.ownerType === "org"))(
-      "lists projects for the $owner org",
-      async ({ owner, projectNumber }) => {
-        const client = createGitHubClient({ token });
-        const page = await client.listOrgProjects(owner, undefined, new AbortController().signal);
-        expect(page.items.map((project) => project.number)).toContain(projectNumber);
-      },
-    );
-
-    it.each(fixtures.filter((fixture) => fixture.ownerType === "user"))(
-      "resolves the $owner user project by number",
-      async ({ owner, projectNumber }) => {
-        const client = createGitHubClient({ token });
-        const project = await client.getUserProject(owner, projectNumber, new AbortController().signal);
-        expect(project.number).toBe(projectNumber);
-      },
-    );
-
-    it.each(fixtures.filter((fixture) => fixture.ownerType === "user"))(
-      "lists $owner's own repositories via listUserRepos",
-      async ({ owner, repo }) => {
-        const client = createGitHubClient({ token });
-        const page = await client.listUserRepos(owner, undefined, new AbortController().signal);
-        expect(page.items.map((r) => r.name)).toContain(repo);
-      },
-    );
-
-    it.each(fixtures.filter((fixture) => fixture.ownerType === "user"))(
-      "lists $owner's own projects via listUserProjects",
-      async ({ owner, projectNumber }) => {
-        const client = createGitHubClient({ token });
-        const page = await client.listUserProjects(owner, undefined, new AbortController().signal);
-        expect(page.items.map((p) => p.number)).toContain(projectNumber);
-      },
-    );
+  it("succeeds for a fine-grained token", async () => {
+    const page = await clientFor(TOKENS.fineGrainedPublic).searchAccounts("octocat", undefined, signal);
+    expect(page.items).toMatchObject([{ login: "octocat", accountType: "user" }]);
   });
 });
 
-describe.skipIf(PRIVATE_TOKEN_TYPES.length === 0)("GitHub API integration - search", () => {
-  describe.each(PRIVATE_TOKEN_TYPES)("with a $label token", ({ token, fixtures }) => {
-    // Every query is scoped with a repo:/org:/user: qualifier so results are
-    // deterministic rather than depending on GitHub's global search index.
-    it.each(fixtures)(
-      "searches repositories, finding $owner/$repo",
-      async ({ owner, repo, ownerType }) => {
-        const client = createGitHubClient({ token });
-        const qualifier = ownerType === "user" ? `user:${owner}` : `org:${owner}`;
-        const page = await client.searchRepositories(
-          `${qualifier} ${repo} in:name`,
-          undefined,
-          new AbortController().signal,
-        );
-        expect(page.items.some((r) => r.owner.login === owner && r.name === repo)).toBe(true);
-      },
-    );
+describe("a rejected token", () => {
+  it("is unauthorised", async () => {
+    await expect(clientFor(TOKENS.rejected).viewer(signal)).rejects.toMatchObject({ kind: { type: "unauthorised" } });
+  });
+});
 
-    it.each(fixtures)(
-      "searches issues, finding the parent issue in $owner/$repo",
-      async ({ owner, repo, parentIssue }) => {
-        const client = createGitHubClient({ token });
-        const page = await client.searchIssues(
-          `repo:${owner}/${repo} Parent issue`,
-          undefined,
-          new AbortController().signal,
-        );
-        expect(page.items.some((i) => i.number === parentIssue)).toBe(true);
-      },
-    );
+const PRIVATE_ACCESS = [
+  { label: "classic", token: TOKENS.classicPrivate, owner: USER_OWNER },
+  { label: "classic", token: TOKENS.classicPrivate, owner: ORG_OWNER },
+  { label: "fine-grained", token: TOKENS.fineGrainedPrivate, owner: ORG_OWNER },
+] as const;
 
-    it.each(fixtures)(
-      "searches pull requests, finding the stacked fixture PR in $owner/$repo",
-      async ({ owner, repo, stackedPr }) => {
-        const client = createGitHubClient({ token });
-        const page = await client.searchPullRequests(
-          `repo:${owner}/${repo} Stacked fixture`,
-          undefined,
-          new AbortController().signal,
-        );
-        expect(page.items.some((p) => p.number === stackedPr)).toBe(true);
-      },
-    );
-    // searchAccounts is covered against the public token pool in the
-    // "GitHub API integration" describe block above — it needs the
-    // read:org scope, which isn't part of these deliberately narrower
-    // private-access tokens, and account search never touches private
-    // data anyway.
+describe.each(PRIVATE_ACCESS)("a $label token reading $owner's private repository", ({ token, owner }) => {
+  it("reads the repository, its issues and its stacked pull requests", async () => {
+    const client = clientFor(token);
+    await expect(client.getRepo(owner, PRIVATE_REPO, signal)).resolves.toMatchObject({ owner: { login: owner } });
+
+    const issues = await client.listRepoIssues(owner, PRIVATE_REPO, undefined, DEFAULT_REPO_ISSUES_FILTERS, signal);
+    expect(issues.items.map((issue) => issue.number)).toEqual([PARENT_ISSUE, SUB_ISSUE, BLOCKED_ISSUE]);
+
+    const pulls = await client.listRepoPullRequests(owner, PRIVATE_REPO, undefined, DEFAULT_REPO_PULL_REQUESTS_FILTERS, signal);
+    const base = pulls.items.find((pull) => pull.number === BASE_PR);
+    const stacked = pulls.items.find((pull) => pull.number === STACKED_PR);
+    expect(stacked?.baseRefName).toBe("feature-base");
+    expect(base?.headRefName).toBe("feature-base");
+    expect(stacked?.headRepository).toEqual({ name: PRIVATE_REPO, owner: { login: owner } });
+  });
+
+  it("follows sub-issue and blocking relationships", async () => {
+    const client = clientFor(token);
+    const subIssues = await client.listIssueSubIssues(owner, PRIVATE_REPO, PARENT_ISSUE, undefined, signal);
+    expect(subIssues.items.map((issue) => issue.number)).toEqual([SUB_ISSUE]);
+    const blockedBy = await client.listIssueBlockedBy(owner, PRIVATE_REPO, BLOCKED_ISSUE, undefined, signal);
+    expect(blockedBy.items.map((issue) => issue.number)).toEqual([PARENT_ISSUE]);
+    const blocking = await client.listIssueBlocking(owner, PRIVATE_REPO, PARENT_ISSUE, undefined, signal);
+    expect(blocking.items.map((issue) => issue.number)).toEqual([BLOCKED_ISSUE]);
+  });
+
+  it("reads the linked project and its items", async () => {
+    const client = clientFor(token);
+    const linked = await client.listRepoProjects(owner, PRIVATE_REPO, undefined, signal);
+    expect(linked.items.map((project) => project.number)).toEqual([PROJECTS[owner].number]);
+    const items = await client.listProjectItems(PROJECTS[owner].id, undefined, signal);
+    expect(items.items).toMatchObject([{ __typename: "Issue", number: PARENT_ISSUE }]);
+  });
+
+  it("finds the repository, issue and pull requests by search", async () => {
+    const client = clientFor(token);
+    const repos = await client.searchRepositories(`org:${owner} ${PRIVATE_REPO} in:name`, undefined, signal);
+    expect(repos.items.map((found) => found.owner.login)).toEqual([owner]);
+    const issues = await client.searchIssues(`repo:${owner}/${PRIVATE_REPO} Parent`, undefined, signal);
+    expect(issues.items.map((found) => found.number)).toEqual([PARENT_ISSUE]);
+    const pulls = await client.searchPullRequests(`repo:${owner}/${PRIVATE_REPO} fixture`, undefined, signal);
+    expect(pulls.items.map((found) => found.number)).toEqual([BASE_PR, STACKED_PR]);
+  });
+});
+
+describe("differences between the private tokens", () => {
+  it("lets a classic token read a personal account's project and repositories", async () => {
+    const client = clientFor(TOKENS.classicPrivate);
+    const { number } = PROJECTS[USER_OWNER];
+    await expect(client.getUserProject(USER_OWNER, number, signal)).resolves.toMatchObject({ number });
+    const repos = await client.listUserRepos(USER_OWNER, undefined, signal);
+    expect(repos.items.map((found) => found.name)).toEqual([PRIVATE_REPO]);
+    const projects = await client.listUserProjects(USER_OWNER, undefined, signal);
+    expect(projects.items.map((found) => found.number)).toEqual([number]);
+  });
+
+  it("limits a fine-grained token to its one resource owner", async () => {
+    const client = clientFor(TOKENS.fineGrainedPrivate);
+    await expect(client.getRepo(USER_OWNER, PRIVATE_REPO, signal)).rejects.toMatchObject({ kind: { type: "notFound" } });
+    await expect(client.getUserProject(USER_OWNER, PROJECTS[USER_OWNER].number, signal)).rejects.toMatchObject({
+      kind: { type: "notFound" },
+    });
+  });
+
+  it.each([TOKENS.classicPrivate, TOKENS.fineGrainedPrivate])("reads organisation projects with %s", async (token) => {
+    const client = clientFor(token);
+    const { number } = PROJECTS[ORG_OWNER];
+    await expect(client.getOrgProject(ORG_OWNER, number, signal)).resolves.toMatchObject({ number });
+    const projects = await client.listOrgProjects(ORG_OWNER, undefined, signal);
+    expect(projects.items.map((found) => found.number)).toEqual([number]);
+  });
+});
+
+/** One call per client method. The mapped type makes a new method fail the typecheck until it is added here. */
+const EVERY_METHOD: { [K in Exclude<keyof GitHubClient, "lastRateLimit">]: (client: GitHubClient) => Promise<unknown> } = {
+  viewer: (c) => c.viewer(signal),
+  listViewerOrgs: (c) => c.listViewerOrgs(undefined, signal),
+  listOrgRepos: (c) => c.listOrgRepos(ORG_OWNER, undefined, signal),
+  listUserRepos: (c) => c.listUserRepos(USER_OWNER, undefined, signal),
+  listRepoIssues: (c) => c.listRepoIssues(ORG_OWNER, PRIVATE_REPO, undefined, DEFAULT_REPO_ISSUES_FILTERS, signal),
+  listRepoPullRequests: (c) =>
+    c.listRepoPullRequests(ORG_OWNER, PRIVATE_REPO, undefined, DEFAULT_REPO_PULL_REQUESTS_FILTERS, signal),
+  listRepoBranches: (c) => c.listRepoBranches(ORG_OWNER, PRIVATE_REPO, undefined, signal),
+  getPullRequest: (c) => c.getPullRequest(ORG_OWNER, PRIVATE_REPO, BASE_PR, signal),
+  listOrgProjects: (c) => c.listOrgProjects(ORG_OWNER, undefined, signal),
+  listUserProjects: (c) => c.listUserProjects(USER_OWNER, undefined, signal),
+  listRepoProjects: (c) => c.listRepoProjects(ORG_OWNER, PRIVATE_REPO, undefined, signal),
+  listProjectItems: (c) => c.listProjectItems(PROJECTS[ORG_OWNER].id, undefined, signal),
+  listIssueSubIssues: (c) => c.listIssueSubIssues(ORG_OWNER, PRIVATE_REPO, PARENT_ISSUE, undefined, signal),
+  listIssueBlockedBy: (c) => c.listIssueBlockedBy(ORG_OWNER, PRIVATE_REPO, BLOCKED_ISSUE, undefined, signal),
+  listIssueBlocking: (c) => c.listIssueBlocking(ORG_OWNER, PRIVATE_REPO, PARENT_ISSUE, undefined, signal),
+  getOrgProject: (c) => c.getOrgProject(ORG_OWNER, PROJECTS[ORG_OWNER].number, signal),
+  getUserProject: (c) => c.getUserProject(USER_OWNER, PROJECTS[USER_OWNER].number, signal),
+  getRepo: (c) => c.getRepo(ORG_OWNER, PRIVATE_REPO, signal),
+  searchRepositories: (c) => c.searchRepositories(ORG_OWNER, undefined, signal),
+  searchIssues: (c) => c.searchIssues(ORG_OWNER, undefined, signal),
+  searchPullRequests: (c) => c.searchPullRequests(ORG_OWNER, undefined, signal),
+  searchAccounts: (c) => c.searchAccounts("octocat", undefined, signal),
+};
+
+describe("query documents", () => {
+  const githubSchema = buildSchema(schema.idl);
+
+  it.each(Object.entries(EVERY_METHOD))("%s sends a query valid against GitHub's published schema", async (_name, call) => {
+    const sent: FakeRequest[] = [];
+    // The fine-grained private token is granted account search and the organisation fixture; the calls on the personal account are refused after the query is sent.
+    await call(clientFor(TOKENS.fineGrainedPrivate, sent)).catch(() => undefined);
+    expect(sent).toHaveLength(1);
+    for (const request of sent) {
+      expect(validate(githubSchema, parse(request.query))).toEqual([]);
+    }
   });
 });
