@@ -1,2 +1,7 @@
 allowBuilds:
   esbuild: true
+# Each moves a transitive dependency off a version with a published advisory that its parent still allows. Remove one once the parent requires the patched version itself.
+overrides:
+  "css-what@<8.1.0": "^8.1.0"
+  "glob@>=9.0.0 <14.0.6": "^14.0.6"
+  "minimatch@>=7.0.0 <11.0.8": "^11.0.8"
