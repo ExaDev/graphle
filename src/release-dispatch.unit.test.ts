@@ -10,6 +10,10 @@ describe("releasing a bot-merged commit", () => {
     expect(workflow("dependabot-auto-merge.yml")).toMatch(/^\s+actions: write/m);
   });
 
+  it("checks pull requests, which the auto-merge waits on", () => {
+    expect(workflow("ci.yml")).toMatch(/^\s+pull_request:/m);
+  });
+
   it("accepts the dispatch", () => {
     expect(workflow("ci.yml")).toMatch(/^\s+workflow_dispatch:/m);
   });
