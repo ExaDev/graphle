@@ -1,42 +1,76 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+
+import { ORG_OWNER, parseRequest, respond, TOKENS, USER_OWNER } from "../src/test/fake-github";
 
 /**
- * Drives the real GitHub auth flow end to end: types a real token into the
- * PAT field, submits via Enter (the fix that prompted writing this test —
- * previously the password field wasn't inside a form and Enter did nothing),
- * and confirms the app actually signs in and loads the viewer's
- * organisations against the live GitHub API. Runs once per configured token
- * type (classic, fine-grained) — graphle supports both, with different scope
- * models (see `GitHubPanel.tsx`'s own scope guidance) — and each is skipped
- * independently when its env var isn't set (see `.env.example`). Named
- * `GH_` rather than `GITHUB_` because GitHub Actions rejects any repository
- * secret name starting with `GITHUB_`; treated as unconfigured when empty,
- * not just when absent, since Actions sets a `secrets.X`-sourced env var to
- * an empty string rather than leaving it unset when the secret is missing.
+ * Drives the GitHub sign-in UI for both token types against an offline GitHub (`src/test/fake-github.ts`). It proves the form submits on Enter, sends the token as a bearer header and renders what comes back, not that a real token signs in.
  */
-const TOKEN_TYPES = [
-  { label: "classic", envVar: "GH_TEST_PAT_CLASSIC", token: process.env.GH_TEST_PAT_CLASSIC },
-  {
-    label: "fine-grained",
-    envVar: "GH_TEST_PAT_FINE_GRAINED",
-    token: process.env.GH_TEST_PAT_FINE_GRAINED,
-  },
-] as const;
 
-for (const { label, envVar, token } of TOKEN_TYPES) {
-  test(`signs in with a real ${label} PAT and loads organisations`, async ({ page }) => {
-    test.skip(token === undefined || token === "", `${envVar} not configured`);
-    if (token === undefined || token === "") throw new Error("unreachable: test.skip guards this");
+// The app is a PWA, and requests made by a service worker bypass routing.
+test.use({ serviceWorkers: "block" });
 
-    await page.goto("/");
-    await page.getByRole("button", { name: "GitHub" }).click();
+const CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-headers": "authorization, content-type",
+};
 
-    await page.getByLabel("Personal access token").fill(token);
-    await page.keyboard.press("Enter");
+/** Answers GitHub's API from the fake and aborts every other request that leaves the machine, returning those aborted. */
+async function goOffline(page: Page): Promise<string[]> {
+  const escaped: string[] = [];
+  await page.route(
+    (url) => url.hostname !== "localhost",
+    async (route) => {
+      const request = route.request();
+      if (request.url() !== "https://api.github.com/graphql") {
+        escaped.push(request.url());
+        await route.abort();
+        return;
+      }
+      if (request.method() === "OPTIONS") {
+        await route.fulfill({ status: 204, headers: CORS });
+        return;
+      }
+      const body = request.postData();
+      if (body === null) throw new Error("GraphQL request without a body");
+      const { status, body: json } = respond((await request.allHeaders()).authorization, parseRequest(body));
+      await route.fulfill({ status, headers: CORS, json });
+    },
+  );
+  return escaped;
+}
 
-    // Successful validation reveals the browse section — content-independent
-    // of the specific token's login or org memberships.
-    await expect(page.getByText("Your organisations")).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText("Loading…")).toBeHidden({ timeout: 15_000 });
+async function submitToken(page: Page, token: string, owner: string | undefined): Promise<void> {
+  await page.goto("./");
+  await page.getByRole("button", { name: "GitHub" }).click();
+  if (owner !== undefined) {
+    await page.getByText("Fine-grained", { exact: true }).click();
+    await page.getByLabel("Resource owner").fill(owner);
+  }
+  await page.getByLabel("Personal access token").fill(token);
+  await page.keyboard.press("Enter");
+}
+
+const SIGN_INS = [
+  { label: "classic", token: TOKENS.classicPrivate, owner: undefined },
+  { label: "fine-grained", token: TOKENS.fineGrainedPrivate, owner: ORG_OWNER },
+];
+
+for (const { label, token, owner } of SIGN_INS) {
+  test(`signs in with a ${label} token and lists organisations`, async ({ page }) => {
+    const escaped = await goOffline(page);
+    await submitToken(page, token, owner);
+
+    await expect(page.getByText(`Signed in as ${USER_OWNER}`)).toBeVisible();
+    await expect(page.getByText("Fixture Organisation")).toBeVisible();
+    expect(escaped).toEqual([]);
   });
 }
+
+test("reports a rejected token and stores nothing", async ({ page }) => {
+  const escaped = await goOffline(page);
+  await submitToken(page, TOKENS.rejected, undefined);
+
+  await expect(page.getByText("Unauthorised — check your PAT scopes")).toBeVisible();
+  await expect(page.getByText("Your organisations")).toBeHidden();
+  expect(escaped).toEqual([]);
+});

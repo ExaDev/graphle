@@ -70,7 +70,6 @@ export default tseslint.config(
       "eslint.config.ts",
       "playwright.config.ts",
       "e2e/**/*.ts",
-      "src/test/load-env.ts",
     ],
     languageOptions: {
       globals: { ...globals.node },

@@ -1,7 +1,5 @@
 import { defineConfig, devices } from "@playwright/test";
 
-import "./src/test/load-env";
-
 /**
  * Mirrors `vite.config.ts`'s own base-path split (GitHub Pages serves the
  * site at /graphle/, local dev/preview is nicer at /) so the same config
