@@ -1,3 +1,10 @@
+## [1.32.1](https://github.com/ExaDev/graphle/compare/v1.32.0...v1.32.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **deps:** update dependencies to clear the published security advisories ([205ffd1](https://github.com/ExaDev/graphle/commit/205ffd180a05a85d9eb28b5546b853af88ad8e9f))
+
 # [1.32.0](https://github.com/ExaDev/graphle/compare/v1.31.1...v1.32.0) (2026-07-13)
 
 
