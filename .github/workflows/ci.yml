@@ -88,6 +88,22 @@ jobs:
             pnpm exec playwright install --with-deps chromium &&
             pnpm test:e2e
 
+  required-checks:
+    name: Required checks
+    # One result for the dependency updates workflow to wait for. It runs even when a job above failed, so that it fails with it.
+    if: always()
+    needs: [lint, typecheck, test, integration-e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            [ "$result" = success ] || { echo "a job finished as $result"; exit 1; }
+          done
+
   release:
     name: Release
     needs: [lint, typecheck, test]
